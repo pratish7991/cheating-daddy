@@ -142,15 +142,17 @@ function arrayBufferToBase64(buffer) {
 
 async function initializeGemini(profile = 'interview', language = 'en-US') {
     const apiKey = await storage.getApiKey();
-    if (apiKey) {
-        const prefs = await storage.getPreferences();
-        const success = await ipcRenderer.invoke('initialize-gemini', apiKey, prefs.customPrompt || '', profile, language);
-        if (success) {
-            cheatingDaddy.setStatus('Live');
-        } else {
-            cheatingDaddy.setStatus('error');
-        }
+    if (!apiKey) return false;
+
+    const prefs = await storage.getPreferences();
+    const success = await ipcRenderer.invoke('initialize-gemini', apiKey, prefs.customPrompt || '', profile, language);
+    if (success) {
+        cheatingDaddy.setStatus('Live');
+        return true;
     }
+
+    cheatingDaddy.setStatus('error');
+    return false;
 }
 
 async function initializeLocal(profile = 'interview') {
@@ -208,14 +210,8 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
     try {
         if (isMacOS) {
-            // On macOS, use SystemAudioDump for audio and getDisplayMedia for screen
+            // Request screen-capture permission before starting SystemAudioDump.
             console.log('Starting macOS capture with SystemAudioDump...');
-
-            // Start macOS audio capture
-            const audioResult = await ipcRenderer.invoke('start-macos-audio');
-            if (!audioResult.success) {
-                throw new Error('Failed to start macOS audio capture: ' + audioResult.error);
-            }
 
             // Get screen capture for screenshots
             mediaStream = await navigator.mediaDevices.getDisplayMedia({
@@ -227,7 +223,14 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
                 audio: false, // Don't use browser audio on macOS
             });
 
-            console.log('macOS screen capture started - audio handled by SystemAudioDump');
+            console.log('macOS screen capture permission granted');
+
+            const audioResult = await ipcRenderer.invoke('start-macos-audio');
+            if (!audioResult.success) {
+                throw new Error(audioResult.error || 'Failed to start macOS system audio capture');
+            }
+
+            console.log('macOS system audio capture started');
 
             if (audioMode === 'mic_only' || audioMode === 'both') {
                 let micStream = null;
@@ -362,9 +365,14 @@ async function startCapture(screenshotIntervalSeconds = 5, imageQuality = 'mediu
 
         // Manual mode only - screenshots captured on demand via shortcut
         console.log('Manual mode enabled - screenshots will be captured on demand only');
+        return { success: true };
     } catch (err) {
         console.error('Error starting capture:', err);
-        cheatingDaddy.setStatus('error');
+        stopCapture();
+        const error = isMacOS && /permission|denied|failed to get sources/i.test(err.message || '')
+            ? 'Screen Recording permission is required. Enable it for Electron or Cheating Daddy in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the app.'
+            : err.message || 'Failed to start audio capture';
+        return { success: false, error };
     }
 }
 

@@ -636,10 +636,23 @@ export class CheatingDaddyApp extends LitElement {
                 return;
             }
 
-            await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            const success = await cheatingDaddy.initializeGemini(this.selectedProfile, this.selectedLanguage);
+            if (!success) {
+                return { success: false, error: 'Gemini Live did not connect. Check your API key, Live model, and network connection.' };
+            }
         }
 
-        cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
+        const captureResult = await cheatingDaddy.startCapture(this.selectedScreenshotInterval, this.selectedImageQuality);
+        if (!captureResult?.success) {
+            if (window.require) {
+                const { ipcRenderer } = window.require('electron');
+                await ipcRenderer.invoke('close-session');
+            }
+            const error = captureResult?.error || 'Unknown capture error';
+            this.setStatus(`Audio capture failed: ${error}`);
+            return { success: false, error };
+        }
+
         this.responses = [];
         this.currentResponseIndex = -1;
         this.startTime = Date.now();

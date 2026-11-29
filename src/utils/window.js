@@ -35,9 +35,19 @@ function createWindow(sendToRenderer, geminiSessionRef) {
     const { session, desktopCapturer } = require('electron');
     session.defaultSession.setDisplayMediaRequestHandler(
         (request, callback) => {
-            desktopCapturer.getSources({ types: ['screen'] }).then(sources => {
-                callback({ video: sources[0], audio: 'loopback' });
-            });
+            desktopCapturer
+                .getSources({ types: ['screen'] })
+                .then(sources => {
+                    if (sources.length === 0) {
+                        callback(null);
+                        return;
+                    }
+                    callback({ video: sources[0], audio: 'loopback' });
+                })
+                .catch(error => {
+                    console.error('Failed to get screen sources for display media:', error);
+                    callback(null);
+                });
         },
         { useSystemPicker: true }
     );

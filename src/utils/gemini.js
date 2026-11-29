@@ -3,7 +3,17 @@ const { BrowserWindow, ipcMain } = require('electron');
 const { spawn } = require('child_process');
 const { saveDebugAudio } = require('../audioUtils');
 const { getSystemPrompt } = require('./prompts');
-const { getAvailableModel, incrementLimitCount, getApiKey, getGroqApiKey, incrementCharUsage, getConfig } = require('../storage');
+const {
+    getAvailableModel,
+    incrementLimitCount,
+    getApiKey,
+    getGroqApiKey,
+    incrementCharUsage,
+    getConfig,
+    updateConfig,
+    getGeminiKeys,
+    cycleActiveKey,
+} = require('../storage');
 const { connectCloud, sendCloudAudio, sendCloudText, sendCloudImage, closeCloud, isCloudActive, setOnTurnComplete } = require('./cloud');
 const { startTransportLog, logTransportEvent, closeTransportLog } = require('./transportLogger');
 
@@ -58,6 +68,11 @@ let sessionParams = null;
 let reconnectAttempts = 0;
 const MAX_RECONNECT_ATTEMPTS = 3;
 const RECONNECT_DELAY = 2000;
+const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
+
+function isUnsupportedLiveModelError(reason) {
+    return /not found for API version|not supported for bidiGenerateContent/i.test(String(reason || ''));
+}
 
 function sendToRenderer(channel, data) {
     const windows = BrowserWindow.getAllWindows();
@@ -163,8 +178,8 @@ async function getEnabledTools() {
     console.log('Google Search enabled:', googleSearchEnabled);
 
     if (googleSearchEnabled === 'true') {
-        tools.push({ googleSearch: {} });
-        console.log('Added Google Search tool');
+        // googleSearch on the Live API returns a bogus "quota exceeded" on free-tier keys — keep it out of the live config
+        console.log('Google Search tool skipped (breaks live session on this tier)');
     } else {
         console.log('Google Search tool disabled');
     }
@@ -723,6 +738,16 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
                         reason: e.reason,
                     });
 
+                    const configuredModel = getConfig().geminiLiveModel;
+                    if (isUnsupportedLiveModelError(e.reason) && configuredModel !== DEFAULT_GEMINI_LIVE_MODEL) {
+                        updateConfig('geminiLiveModel', DEFAULT_GEMINI_LIVE_MODEL);
+                        logTransportEvent('gemini.live.model_fallback', {
+                            from: configuredModel,
+                            to: DEFAULT_GEMINI_LIVE_MODEL,
+                        });
+                        sendToRenderer('update-status', `Unsupported Live model; switching to ${DEFAULT_GEMINI_LIVE_MODEL}`);
+                    }
+
                     // Don't reconnect if user intentionally closed
                     if (isUserClosing) {
                         isUserClosing = false;
@@ -742,7 +767,7 @@ async function initializeGeminiSession(apiKey, customPrompt = '', profile = 'int
             },
             config: {
                 responseModalities: [Modality.AUDIO],
-                proactivity: { proactiveAudio: true },
+                // proactivity was removed from the v1beta Live setup — sending it closes the session with "Unknown name"
                 outputAudioTranscription: {},
                 tools: enabledTools,
                 // Enable speaker diarization
@@ -867,7 +892,9 @@ function killExistingSystemAudioDump() {
 }
 
 async function startMacOSAudioCapture(geminiSessionRef) {
-    if (process.platform !== 'darwin') return false;
+    if (process.platform !== 'darwin') {
+        return { success: false, error: 'macOS audio capture only available on macOS' };
+    }
 
     // Kill any existing SystemAudioDump processes first
     await killExistingSystemAudioDump();
@@ -897,7 +924,7 @@ async function startMacOSAudioCapture(geminiSessionRef) {
 
     if (!systemAudioProc.pid) {
         console.error('Failed to start SystemAudioDump');
-        return false;
+        return { success: false, error: 'Failed to start the macOS system audio helper' };
     }
 
     console.log('SystemAudioDump started with PID:', systemAudioProc.pid);
@@ -909,9 +936,69 @@ async function startMacOSAudioCapture(geminiSessionRef) {
     const CHUNK_SIZE = SAMPLE_RATE * BYTES_PER_SAMPLE * CHANNELS * CHUNK_DURATION;
 
     let audioBuffer = Buffer.alloc(0);
+    let startupBuffer = Buffer.alloc(0);
+    let startupOutput = '';
+    let captureReady = false;
+    let startupResolved = false;
+    let resolveStartup;
+    let startupTimeout;
+    const startupResult = new Promise(resolve => {
+        resolveStartup = resolve;
+    });
+    const finishStartup = result => {
+        if (startupResolved) return;
+        startupResolved = true;
+        clearTimeout(startupTimeout);
+        resolveStartup(result);
+    };
+    const permissionError =
+        'Screen Recording permission is required. Enable it for Electron or Cheating Daddy in System Settings > Privacy & Security > Screen & System Audio Recording, then restart the app.';
+    const inspectStartupOutput = output => {
+        startupOutput += output;
+        if (/permission denied|screen recording permission required/i.test(startupOutput)) {
+            finishStartup({ success: false, error: permissionError });
+            return;
+        }
+
+        if (startupOutput.includes('Capturing system audio.')) {
+            captureReady = true;
+            startupBuffer = Buffer.alloc(0);
+            finishStartup({ success: true });
+        }
+    };
+
+    startupTimeout = setTimeout(() => {
+        const error = /permission denied|screen recording permission required/i.test(startupOutput)
+            ? permissionError
+            : 'The macOS system audio helper did not become ready. Check Screen & System Audio Recording permission in System Settings.';
+        finishStartup({ success: false, error });
+        if (systemAudioProc && systemAudioProc.exitCode === null) {
+            systemAudioProc.kill('SIGTERM');
+        }
+    }, 5000);
 
     systemAudioProc.stdout.on('data', data => {
-        audioBuffer = Buffer.concat([audioBuffer, data]);
+        let audioData = data;
+        if (!captureReady) {
+            startupBuffer = Buffer.concat([startupBuffer, data]);
+            inspectStartupOutput(data.toString('utf8'));
+            if (startupResolved && !captureReady) return;
+
+            const captureMarker = Buffer.from('Capturing system audio.');
+            const captureMarkerIndex = startupBuffer.indexOf(captureMarker);
+            if (captureMarkerIndex >= 0) {
+                const lineEnd = startupBuffer.indexOf(0x0a, captureMarkerIndex);
+                audioData = lineEnd >= 0 ? startupBuffer.subarray(lineEnd + 1) : Buffer.alloc(0);
+            } else if (captureReady) {
+                audioData = Buffer.alloc(0);
+            } else {
+                return;
+            }
+
+            startupBuffer = Buffer.alloc(0);
+        }
+
+        audioBuffer = Buffer.concat([audioBuffer, audioData]);
 
         while (audioBuffer.length >= CHUNK_SIZE) {
             const chunk = audioBuffer.slice(0, CHUNK_SIZE);
@@ -941,20 +1028,31 @@ async function startMacOSAudioCapture(geminiSessionRef) {
     });
 
     systemAudioProc.stderr.on('data', data => {
-        console.error('SystemAudioDump stderr:', data.toString());
+        const output = data.toString();
+        console.error('SystemAudioDump stderr:', output);
+        if (!captureReady) {
+            inspectStartupOutput(output);
+        }
     });
 
     systemAudioProc.on('close', code => {
         console.log('SystemAudioDump process closed with code:', code);
+        if (!startupResolved) {
+            const error = /permission denied|screen recording permission required/i.test(startupOutput)
+                ? permissionError
+                : `The macOS system audio helper exited before capture started (code ${code}).`;
+            finishStartup({ success: false, error });
+        }
         systemAudioProc = null;
     });
 
     systemAudioProc.on('error', err => {
         console.error('SystemAudioDump process error:', err);
+        finishStartup({ success: false, error: err.message });
         systemAudioProc = null;
     });
 
-    return true;
+    return startupResult;
 }
 
 function convertStereoToMono(stereoBuffer) {
@@ -993,60 +1091,111 @@ async function sendAudioToGemini(base64Data, geminiSessionRef) {
     }
 }
 
-async function sendImageToGeminiHttp(base64Data, prompt) {
-    // Get available model based on rate limits
-    const model = getAvailableModel();
+// Tried in order when the preferred model can't serve the request. The newest
+// model is the one that gets overloaded (503) on free tiers, while the older
+// ones keep answering, so falling back beats failing the request.
+const IMAGE_MODEL_FALLBACKS = ['gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 
-    const apiKey = getApiKey();
-    if (!apiKey) {
+function getErrorStatus(error) {
+    return error?.status ?? error?.code ?? error?.response?.status;
+}
+
+function isQuotaError(error) {
+    return getErrorStatus(error) === 429 || /exceeded your current quota|resource_exhausted/i.test(String(error?.message || ''));
+}
+
+// 503 (overloaded), 500 (transient) and quota all mean "ask someone else"
+function isRetryableModelError(error) {
+    const status = getErrorStatus(error);
+    if (status === 503 || status === 500 || status === 429) return true;
+
+    return /unavailable|overloaded|high demand|internal error|not found for API version/i.test(String(error?.message || ''));
+}
+
+async function sendImageToGeminiHttp(base64Data, prompt) {
+    if (!getApiKey()) {
         return { success: false, error: 'No API key configured' };
     }
 
-    try {
-        const ai = new GoogleGenAI({ apiKey: apiKey });
-
-        const contents = [
-            {
-                inlineData: {
-                    mimeType: 'image/jpeg',
-                    data: base64Data,
-                },
+    const contents = [
+        {
+            inlineData: {
+                mimeType: 'image/jpeg',
+                data: base64Data,
             },
-            { text: prompt },
-        ];
+        },
+        { text: prompt },
+    ];
 
-        console.log(`Sending image to ${model} (streaming)...`);
-        const response = await ai.models.generateContentStream({
-            model: model,
-            contents: contents,
-        });
+    // Start from the rate-limit-aware pick, then walk the rest of the chain
+    const preferred = getAvailableModel();
+    const models = [preferred, ...IMAGE_MODEL_FALLBACKS.filter(model => model !== preferred)];
+    // Key rotation only applies when multiple keys are stored
+    const keyCount = Math.max((typeof getGeminiKeys === 'function' ? getGeminiKeys() : []).length, 1);
 
-        // Increment count after successful call
-        incrementLimitCount(model);
+    let lastError = 'Unknown error';
+    let hasStreamedText = false;
 
-        // Stream the response
-        let fullText = '';
-        let isFirst = true;
-        for await (const chunk of response) {
-            const chunkText = chunk.text;
-            if (chunkText) {
-                fullText += chunkText;
-                // Send to renderer - new response for first chunk, update for subsequent
-                sendToRenderer(isFirst ? 'new-response' : 'update-response', fullText);
-                isFirst = false;
+    for (let keyAttempt = 0; keyAttempt < keyCount; keyAttempt++) {
+        const ai = new GoogleGenAI({ apiKey: getApiKey() });
+        let sawQuotaError = false;
+
+        for (const model of models) {
+            try {
+                console.log(`Sending image to ${model} (streaming)...`);
+                const response = await ai.models.generateContentStream({ model, contents });
+
+                let fullText = '';
+                let isFirst = true;
+                for await (const chunk of response) {
+                    const chunkText = chunk.text;
+                    if (chunkText) {
+                        fullText += chunkText;
+                        hasStreamedText = true;
+                        // Send to renderer - new response for first chunk, update for subsequent
+                        sendToRenderer(isFirst ? 'new-response' : 'update-response', fullText);
+                        isFirst = false;
+                    }
+                }
+
+                incrementLimitCount(model);
+                console.log(`Image response completed from ${model}`);
+
+                if (model !== preferred) {
+                    sendToRenderer('update-status', `Answered by ${model}`);
+                }
+
+                saveScreenAnalysis(prompt, fullText, model);
+
+                return { success: true, text: fullText, model: model };
+            } catch (error) {
+                lastError = error.message || String(error);
+                console.error(`Image request failed on ${model}:`, lastError);
+
+                // Text already on screen came from this attempt; retrying would duplicate it
+                if (hasStreamedText) {
+                    return { success: false, error: lastError };
+                }
+
+                if (isQuotaError(error)) {
+                    sawQuotaError = true;
+                } else if (!isRetryableModelError(error)) {
+                    return { success: false, error: lastError };
+                }
+
+                sendToRenderer('update-status', `${model} unavailable, trying another model...`);
             }
         }
 
-        console.log(`Image response completed from ${model}`);
+        // Every model refused. If that was quota, another stored key may still have some.
+        if (!sawQuotaError || keyCount < 2 || typeof cycleActiveKey !== 'function') break;
 
-        // Save screen analysis to history
-        saveScreenAnalysis(prompt, fullText, model);
-
-        return { success: true, text: fullText, model: model };
-    } catch (error) {
-        console.error('Error sending image to Gemini HTTP:', error);
-        return { success: false, error: error.message };
+        const nextIndex = cycleActiveKey();
+        console.log(`Quota exhausted on this key, switching to slot ${nextIndex + 1}`);
+        sendToRenderer('update-status', `Quota reached, switched to key ${nextIndex + 1}`);
     }
+
+    return { success: false, error: lastError };
 }
 
 function setupGeminiIpcHandlers(geminiSessionRef) {
@@ -1258,8 +1407,7 @@ function setupGeminiIpcHandlers(geminiSessionRef) {
         }
 
         try {
-            const success = await startMacOSAudioCapture(geminiSessionRef);
-            return { success };
+            return await startMacOSAudioCapture(geminiSessionRef);
         } catch (error) {
             console.error('Error starting macOS audio capture:', error);
             return { success: false, error: error.message };

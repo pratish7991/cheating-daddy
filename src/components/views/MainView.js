@@ -704,6 +704,7 @@ export class MainView extends LitElement {
         _disableGroqThinking: { state: true },
         _tokenError: { state: true },
         _keyError: { state: true },
+        _startError: { state: true },
         // Local AI state
         _localLlmModel: { state: true },
         _useCustomLocalLlmModel: { state: true },
@@ -733,6 +734,7 @@ export class MainView extends LitElement {
         this._disableGroqThinking = true;
         this._tokenError = false;
         this._keyError = false;
+        this._startError = '';
         this._showLocalHelp = false;
         this._localLlmModel = 'unsloth/Qwen3.5-4B-GGUF:Q4_K_M';
         this._useCustomLocalLlmModel = false;
@@ -1019,7 +1021,7 @@ export class MainView extends LitElement {
 
     // ── Start ──
 
-    _handleStart() {
+    async _handleStart() {
         if (this.isInitializing || this.downloadProgress.active) return;
 
         if (this._mode === 'byok') {
@@ -1034,7 +1036,19 @@ export class MainView extends LitElement {
             }
         }
 
-        this.onStart();
+        this._startError = '';
+        this.isInitializing = true;
+        try {
+            const result = await this.onStart();
+            if (result?.success === false) {
+                this._startError = result.error || 'Could not start the session.';
+            }
+        } catch (error) {
+            console.error('Failed to start session:', error);
+            this._startError = error.message || 'Could not start the session.';
+        } finally {
+            this.isInitializing = false;
+        }
     }
 
     triggerApiKeyError() {
@@ -1115,10 +1129,11 @@ export class MainView extends LitElement {
                         : ''
                 }
                 <span class="btn-label">
-                    ${isDownloading ? (hasPercentage ? `${percentage}%` : 'Preparing...') : 'Start Session'}
+                    ${isDownloading ? (hasPercentage ? `${percentage}%` : 'Preparing...') : this.isInitializing ? 'Starting...' : 'Start Session'}
                     ${isDownloading ? '' : html`<span class="shortcut-hint">${isMac ? cmdIcon : ctrlIcon}${enterIcon}</span>`}
                 </span>
             </button>
+            ${this._startError ? html`<div class="warning-callout" role="alert">${this._startError}</div>` : ''}
             ${
                 isDownloading
                     ? html`

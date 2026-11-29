@@ -687,14 +687,6 @@ export class AssistantView extends LitElement {
             ` : ''}
 
             <div class="input-bar">
-                <div class="input-bar-inner">
-                    <input
-                        type="text"
-                        id="textInput"
-                        placeholder="Type a message..."
-                        @keydown=${this.handleTextKeydown}
-                    />
-                </div>
                 <button class="analyze-btn ${this.isAnalyzing ? 'analyzing' : ''}" @click=${this.handleScreenAnswer}>
                     <canvas class="analyze-canvas"></canvas>
                     <span class="analyze-btn-content">
@@ -704,6 +696,14 @@ export class AssistantView extends LitElement {
                         Analyze Screen
                     </span>
                 </button>
+                <div class="input-bar-inner">
+                    <input
+                        type="text"
+                        id="textInput"
+                        placeholder="Type a message..."
+                        @keydown=${this.handleTextKeydown}
+                    />
+                </div>
             </div>
         `;
     }
